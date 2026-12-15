@@ -1219,6 +1219,7 @@
       <div class="check-circle">✓</div>
       <h2 style="font-weight: 900; margin-bottom: 8px;">تم تسجيل طلبيتك بنجاح!</h2>
       <p style="color: #475569; margin-bottom: 16px;">شكراً لثقتك في <strong>KM Brico</strong>. سيتصل بك فريقنا على الرقم <strong id="confirmPhone" dir="ltr"></strong> في أقرب وقت لتأكيد الطلبية.</p>
+        <p id="sendWarning" role="alert" style="display:none;color:#b91c1c;font-weight:700;margin-bottom:12px;line-height:1.7">تعذر تأكيد وصول طلبيتك. من فضلك اتصل بنا على <a href="tel:0775391266" dir="ltr">0775391266</a></p>
       <button onclick="document.getElementById('successModal').classList.remove('open')" class="submit-btn" style="padding: 12px;">حسناً</button>
     </div>
   </div>
@@ -1392,6 +1393,53 @@
       if (el) el.addEventListener("change", trackInitiateCheckout, { once: true });
     });
 
+    // ---- Envoi des commandes : succès UNIQUEMENT si Google Sheet confirme ----
+    const PENDING_KEY = "kmbrico_pending_orders";
+    function readPending() { try { return JSON.parse(localStorage.getItem(PENDING_KEY) || "[]"); } catch (e) { return []; } }
+    function writePending(list) { try { localStorage.setItem(PENDING_KEY, JSON.stringify(list)); } catch (e) {} }
+    function removePending(id) { writePending(readPending().filter(o => o.Order_ID !== id)); }
+
+    async function postOrder(payload) {
+      // On lit la réponse du script : {"result":"success"} = la ligne est écrite dans le Sheet.
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 20000);
+      try {
+        const res = await fetch(GOOGLE_SHEETS_WEBAPP_URL, {
+          method: "POST",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify(payload),
+          keepalive: true,
+          signal: ctrl.signal
+        });
+        const data = await res.json();
+        return data.result === "success";
+      } catch (err) { return false; }
+      finally { clearTimeout(timer); }
+    }
+
+    // Réessais sans risque de doublon : le script ignore un Order_ID déjà enregistré.
+    async function sendWithRetry(payload) {
+      const waits = [0, 2000];
+      for (let n = 0; n < waits.length; n++) {
+        if (waits[n]) await new Promise(r => setTimeout(r, waits[n]));
+        if (await postOrder(payload)) return true;
+      }
+      return false;
+    }
+
+    // Commandes non confirmées (Internet coupé...) : renvoyées plus tard.
+    const inflight = new Set();
+    async function flushPending() {
+      for (const p of readPending()) {
+        if (inflight.has(p.Order_ID)) continue;
+        inflight.add(p.Order_ID);
+        if (await postOrder(p)) removePending(p.Order_ID);
+        inflight.delete(p.Order_ID);
+      }
+    }
+    window.addEventListener("online", flushPending);
+    window.addEventListener("load", () => setTimeout(flushPending, 2000));
+
     document.getElementById("checkoutForm").addEventListener("submit", async function(e) {
       e.preventDefault();
       const btn = document.getElementById("submitOrderBtn");
@@ -1425,44 +1473,30 @@
         Total_DZD: totalNum + " DZD"
       };
 
-      // 1. Envoi vers Google Sheets (si l'URL Apps Script est renseignée)
-      const requests = [];
-      if (GOOGLE_SHEETS_WEBAPP_URL && !GOOGLE_SHEETS_WEBAPP_URL.includes("VOTRE_URL")) {
-        requests.push(
-          fetch(GOOGLE_SHEETS_WEBAPP_URL, {
-            method: "POST",
-            mode: "no-cors",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(orderPayload)
-          }).catch(err => console.warn("Google Sheets sync warning:", err))
-        );
-      }
+      // Gardée sur le téléphone jusqu'à la confirmation de Google Sheet
+      writePending(readPending().concat(orderPayload));
+      inflight.add(orderPayload.Order_ID);
+      const warn = document.getElementById("sendWarning");
+      warn.style.display = "none";
 
-      // 2. Envoi de la notification par email vers medjadjiabdelkrim@gmail.com
-      requests.push(
-        fetch("https://formsubmit.co/ajax/" + OWNER_EMAIL, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Accept": "application/json"
-          },
-          body: JSON.stringify(orderPayload)
-        }).catch(err => console.warn("Email notification warning:", err))
-      );
+      // Envoi en arrière-plan : le client voit le message tout de suite
+      sendWithRetry(orderPayload).then(saved => {
+        inflight.delete(orderPayload.Order_ID);
+        if (!saved) { warn.style.display = "block"; return; }
+        removePending(orderPayload.Order_ID);
 
-      await Promise.allSettled(requests);
-
-      // 3. Déclenchement Meta Pixel Purchase
-      if (typeof fbq === "function") {
-        fbq("track", "Purchase", {
-          content_name: "KM Brico Electric Brush 9in1",
-          content_ids: ["KM_BRICO_9IN1"],
-          content_type: "product",
-          currency: "DZD",
-          value: totalNum,
-          num_items: qtyNum
-        }, { eventID: eventId });
-      }
+        // 3. Déclenchement Meta Pixel Purchase
+        if (typeof fbq === "function") {
+          fbq("track", "Purchase", {
+            content_name: "KM Brico Electric Brush 9in1",
+            content_ids: ["KM_BRICO_9IN1"],
+            content_type: "product",
+            currency: "DZD",
+            value: totalNum,
+            num_items: qtyNum
+          }, { eventID: orderPayload.Order_ID });
+        }
+      });
 
       const confPhoneEl = document.getElementById("confirmPhone"); if (confPhoneEl) confPhoneEl.textContent = orderPayload.Telephone;
       document.getElementById("successModal").classList.add("open");
